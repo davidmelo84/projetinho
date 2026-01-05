@@ -1,0 +1,618 @@
+# 🏗️ Guia de Refatoração para Arquitetura Hexagonal
+
+## 📋 Estrutura Proposta
+
+```
+back/src/main/java/com/crypto/
+│
+├── domain/                          # ⬢ HEXÁGONO (Núcleo)
+│   ├── model/                       # Entidades de domínio
+│   │   ├── Portfolio.java           
+│   │   ├── CryptoCurrency.java
+│   │   ├── Trade.java
+│   │   └── Alert.java
+│   │
+│   ├── valueobject/                 # Value Objects
+│   │   ├── Money.java
+│   │   ├── CoinSymbol.java
+│   │   ├── Percentage.java
+│   │   └── Email.java
+│   │
+│   ├── service/                     # Serviços de domínio
+│   │   ├── PortfolioCalculator.java
+│   │   ├── TradingStrategy.java
+│   │   └── AlertEvaluator.java
+│   │
+│   └── port/                        # Portas (interfaces)
+│       ├── in/                      # Use Cases (entrada)
+│       │   ├── CreatePortfolioUseCase.java
+│       │   ├── ExecuteTradeUseCase.java
+│       │   └── EvaluateAlertsUseCase.java
+│       │
+│       └── out/                     # Portas de saída
+│           ├── CryptoPriceProvider.java
+│           ├── PortfolioRepository.java
+│           ├── NotificationSender.java
+│           └── TradeExecutor.java
+│
+├── application/                     # 🔧 Camada de Aplicação
+│   ├── usecase/                     # Implementação dos Use Cases
+│   │   ├── CreatePortfolioUseCaseImpl.java
+│   │   ├── ExecuteTradeUseCaseImpl.java
+│   │   └── EvaluateAlertsUseCaseImpl.java
+│   │
+│   └── dto/                         # DTOs de aplicação
+│       ├── CreatePortfolioRequest.java
+│       └── TradeResult.java
+│
+└── adapter/                         # 🔌 Adaptadores (Infraestrutura)
+    ├── in/                          # Adaptadores de entrada
+    │   ├── rest/                    # Controllers REST
+    │   │   ├── PortfolioController.java
+    │   │   └── TradingBotController.java
+    │   │
+    │   ├── websocket/               # WebSocket
+    │   │   └── CryptoPriceWebSocket.java
+    │   │
+    │   └── scheduler/               # Schedulers
+    │       └── AlertScheduler.java
+    │
+    └── out/                         # Adaptadores de saída
+        ├── persistence/             # JPA/Database
+        │   ├── PortfolioJpaRepository.java
+        │   ├── PortfolioRepositoryAdapter.java
+        │   └── entity/
+        │       └── PortfolioEntity.java
+        │
+        ├── api/                     # APIs externas
+        │   ├── CoinGeckoAdapter.java
+        │   └── BinanceAdapter.java
+        │
+        └── notification/            # Notificações
+            ├── SendGridAdapter.java
+            └── TelegramAdapter.java
+```
+
+---
+
+## 🎯 Exemplo Prático: Portfolio
+
+### 1️⃣ **Domain Model** (Entidade Rica)
+
+```java
+// domain/model/Portfolio.java
+package com.crypto.domain.model;
+
+import com.crypto.domain.valueobject.*;
+import java.util.*;
+
+public class Portfolio {
+    private final PortfolioId id;
+    private final UserId userId;
+    private final Map<CoinSymbol, Position> positions;
+    
+    // Construtor privado - usar Factory
+    private Portfolio(PortfolioId id, UserId userId) {
+        this.id = id;
+        this.userId = userId;
+        this.positions = new HashMap<>();
+    }
+    
+    public static Portfolio create(UserId userId) {
+        return new Portfolio(PortfolioId.generate(), userId);
+    }
+    
+    // Lógica de negócio no domínio
+    public void buy(CoinSymbol symbol, Quantity quantity, Money pricePerUnit) {
+        Position position = positions.get(symbol);
+        
+        if (position == null) {
+            position = Position.createNew(symbol, quantity, pricePerUnit);
+        } else {
+            position = position.increasePosition(quantity, pricePerUnit);
+        }
+        
+        positions.put(symbol, position);
+    }
+    
+    public void sell(CoinSymbol symbol, Quantity quantity, Money currentPrice) {
+        Position position = positions.get(symbol);
+        
+        if (position == null) {
+            throw new InsufficientBalanceException(symbol);
+        }
+        
+        if (position.getQuantity().isLessThan(quantity)) {
+            throw new InsufficientBalanceException(
+                symbol, position.getQuantity(), quantity
+            );
+        }
+        
+        Position updatedPosition = position.decreasePosition(quantity);
+        
+        if (updatedPosition.isEmpty()) {
+            positions.remove(symbol);
+        } else {
+            positions.put(symbol, updatedPosition);
+        }
+    }
+    
+    public Money calculateTotalValue(Map<CoinSymbol, Money> currentPrices) {
+        return positions.values().stream()
+            .map(position -> position.calculateValue(currentPrices.get(position.getCoinSymbol())))
+            .reduce(Money.ZERO, Money::add);
+    }
+    
+    public Money calculateTotalInvested() {
+        return positions.values().stream()
+            .map(Position::getTotalInvested)
+            .reduce(Money.ZERO, Money::add);
+    }
+    
+    public Percentage calculateProfitLoss(Map<CoinSymbol, Money> currentPrices) {
+        Money totalValue = calculateTotalValue(currentPrices);
+        Money totalInvested = calculateTotalInvested();
+        return Percentage.calculate(totalValue, totalInvested);
+    }
+    
+    // Getters
+    public PortfolioId getId() { return id; }
+    public UserId getUserId() { return userId; }
+    public Collection<Position> getPositions() { 
+        return Collections.unmodifiableCollection(positions.values()); 
+    }
+}
+```
+
+### 2️⃣ **Value Objects** (Imutáveis)
+
+```java
+// domain/valueobject/Money.java
+package com.crypto.domain.valueobject;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Objects;
+
+public final class Money {
+    public static final Money ZERO = new Money(BigDecimal.ZERO);
+    
+    private final BigDecimal amount;
+    
+    private Money(BigDecimal amount) {
+        if (amount == null) {
+            throw new IllegalArgumentException("Amount cannot be null");
+        }
+        this.amount = amount.setScale(2, RoundingMode.HALF_UP);
+    }
+    
+    public static Money of(BigDecimal amount) {
+        return new Money(amount);
+    }
+    
+    public static Money of(double amount) {
+        return new Money(BigDecimal.valueOf(amount));
+    }
+    
+    public Money add(Money other) {
+        return new Money(this.amount.add(other.amount));
+    }
+    
+    public Money subtract(Money other) {
+        return new Money(this.amount.subtract(other.amount));
+    }
+    
+    public Money multiply(Quantity quantity) {
+        return new Money(this.amount.multiply(quantity.getValue()));
+    }
+    
+    public boolean isGreaterThan(Money other) {
+        return this.amount.compareTo(other.amount) > 0;
+    }
+    
+    public BigDecimal getAmount() {
+        return amount;
+    }
+    
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        Money money = (Money) o;
+        return amount.compareTo(money.amount) == 0;
+    }
+    
+    @Override
+    public int hashCode() {
+        return Objects.hash(amount);
+    }
+    
+    @Override
+    public String toString() {
+        return "$" + amount.toString();
+    }
+}
+```
+
+### 3️⃣ **Port (Interface)** - Entrada
+
+```java
+// domain/port/in/BuyAssetUseCase.java
+package com.crypto.domain.port.in;
+
+import com.crypto.domain.valueobject.*;
+
+public interface BuyAssetUseCase {
+    
+    BuyAssetResult execute(BuyAssetCommand command);
+    
+    record BuyAssetCommand(
+        UserId userId,
+        CoinSymbol coinSymbol,
+        Quantity quantity,
+        Money pricePerUnit
+    ) {
+        public BuyAssetCommand {
+            if (userId == null) throw new IllegalArgumentException("userId required");
+            if (coinSymbol == null) throw new IllegalArgumentException("coinSymbol required");
+            if (quantity == null || quantity.isZero()) 
+                throw new IllegalArgumentException("quantity must be positive");
+            if (pricePerUnit == null || pricePerUnit.isGreaterThan(Money.ZERO)) 
+                throw new IllegalArgumentException("pricePerUnit must be positive");
+        }
+    }
+    
+    record BuyAssetResult(
+        PortfolioId portfolioId,
+        Money totalInvested,
+        Money averagePrice,
+        Quantity totalQuantity
+    ) {}
+}
+```
+
+### 4️⃣ **Port (Interface)** - Saída
+
+```java
+// domain/port/out/PortfolioRepository.java
+package com.crypto.domain.port.out;
+
+import com.crypto.domain.model.Portfolio;
+import com.crypto.domain.valueobject.*;
+import java.util.Optional;
+
+public interface PortfolioRepository {
+    
+    Portfolio save(Portfolio portfolio);
+    
+    Optional<Portfolio> findById(PortfolioId id);
+    
+    Optional<Portfolio> findByUserId(UserId userId);
+    
+    void delete(PortfolioId id);
+}
+```
+
+```java
+// domain/port/out/CryptoPriceProvider.java
+package com.crypto.domain.port.out;
+
+import com.crypto.domain.valueobject.*;
+import java.util.Map;
+
+public interface CryptoPriceProvider {
+    
+    Money getCurrentPrice(CoinSymbol symbol);
+    
+    Map<CoinSymbol, Money> getCurrentPrices(Set<CoinSymbol> symbols);
+    
+    PriceHistory getHistory(CoinSymbol symbol, int days);
+}
+```
+
+### 5️⃣ **Use Case Implementation**
+
+```java
+// application/usecase/BuyAssetUseCaseImpl.java
+package com.crypto.application.usecase;
+
+import com.crypto.domain.model.Portfolio;
+import com.crypto.domain.port.in.BuyAssetUseCase;
+import com.crypto.domain.port.out.PortfolioRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+@RequiredArgsConstructor
+public class BuyAssetUseCaseImpl implements BuyAssetUseCase {
+    
+    private final PortfolioRepository portfolioRepository;
+    
+    @Override
+    @Transactional
+    public BuyAssetResult execute(BuyAssetCommand command) {
+        // 1. Buscar ou criar portfolio
+        Portfolio portfolio = portfolioRepository
+            .findByUserId(command.userId())
+            .orElseGet(() -> Portfolio.create(command.userId()));
+        
+        // 2. Executar compra (lógica no domínio)
+        portfolio.buy(
+            command.coinSymbol(),
+            command.quantity(),
+            command.pricePerUnit()
+        );
+        
+        // 3. Salvar
+        Portfolio saved = portfolioRepository.save(portfolio);
+        
+        // 4. Retornar resultado
+        var position = saved.getPositions().stream()
+            .filter(p -> p.getCoinSymbol().equals(command.coinSymbol()))
+            .findFirst()
+            .orElseThrow();
+        
+        return new BuyAssetResult(
+            saved.getId(),
+            position.getTotalInvested(),
+            position.getAveragePrice(),
+            position.getQuantity()
+        );
+    }
+}
+```
+
+### 6️⃣ **Adapter - REST Controller**
+
+```java
+// adapter/in/rest/PortfolioController.java
+package com.crypto.adapter.in.rest;
+
+import com.crypto.domain.port.in.BuyAssetUseCase;
+import com.crypto.domain.valueobject.*;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api/portfolio")
+@RequiredArgsConstructor
+public class PortfolioController {
+    
+    private final BuyAssetUseCase buyAssetUseCase;
+    
+    @PostMapping("/buy")
+    public ResponseEntity<BuyAssetResponse> buyAsset(
+        @RequestBody BuyAssetRequest request,
+        Authentication auth
+    ) {
+        // Converter DTO → Domain
+        var command = new BuyAssetUseCase.BuyAssetCommand(
+            UserId.of(auth.getName()),
+            CoinSymbol.of(request.coinSymbol()),
+            Quantity.of(request.quantity()),
+            Money.of(request.pricePerUnit())
+        );
+        
+        // Executar use case
+        var result = buyAssetUseCase.execute(command);
+        
+        // Converter Domain → DTO
+        return ResponseEntity.ok(new BuyAssetResponse(
+            result.portfolioId().getValue(),
+            result.totalInvested().getAmount(),
+            result.averagePrice().getAmount(),
+            result.totalQuantity().getValue()
+        ));
+    }
+    
+    // DTOs
+    record BuyAssetRequest(
+        String coinSymbol,
+        double quantity,
+        double pricePerUnit
+    ) {}
+    
+    record BuyAssetResponse(
+        String portfolioId,
+        BigDecimal totalInvested,
+        BigDecimal averagePrice,
+        BigDecimal totalQuantity
+    ) {}
+}
+```
+
+### 7️⃣ **Adapter - JPA Repository**
+
+```java
+// adapter/out/persistence/PortfolioRepositoryAdapter.java
+package com.crypto.adapter.out.persistence;
+
+import com.crypto.domain.model.Portfolio;
+import com.crypto.domain.port.out.PortfolioRepository;
+import com.crypto.domain.valueobject.*;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Component;
+
+@Component
+@RequiredArgsConstructor
+public class PortfolioRepositoryAdapter implements PortfolioRepository {
+    
+    private final PortfolioJpaRepository jpaRepository;
+    private final PortfolioMapper mapper;
+    
+    @Override
+    public Portfolio save(Portfolio portfolio) {
+        PortfolioEntity entity = mapper.toEntity(portfolio);
+        PortfolioEntity saved = jpaRepository.save(entity);
+        return mapper.toDomain(saved);
+    }
+    
+    @Override
+    public Optional<Portfolio> findById(PortfolioId id) {
+        return jpaRepository.findById(id.getValue())
+            .map(mapper::toDomain);
+    }
+    
+    @Override
+    public Optional<Portfolio> findByUserId(UserId userId) {
+        return jpaRepository.findByUserId(userId.getValue())
+            .map(mapper::toDomain);
+    }
+    
+    @Override
+    public void delete(PortfolioId id) {
+        jpaRepository.deleteById(id.getValue());
+    }
+}
+```
+
+---
+
+## 📊 Comparação: Antes vs Depois
+
+### **ANTES** (Arquitetura em Camadas)
+
+```java
+// ❌ Service acoplado ao Spring e JPA
+@Service
+@RequiredArgsConstructor
+public class PortfolioService {
+    private final PortfolioRepository repository; // JPA
+    private final TransactionRepository transactionRepo; // JPA
+    private final CryptoService cryptoService; // Spring
+    
+    public Transaction addTransaction(String username, Transaction tx) {
+        // Lógica misturada com infraestrutura
+        User user = userRepository.findByUsername(username).orElseThrow();
+        tx.setUser(user);
+        Transaction saved = transactionRepository.save(tx);
+        updatePortfolio(user, tx); // Lógica complexa aqui
+        return saved;
+    }
+}
+```
+
+**Problemas:**
+- ❌ Difícil de testar sem Spring
+- ❌ Lógica de negócio espalhada
+- ❌ Acoplamento forte com JPA
+- ❌ Modelo anêmico (sem comportamento)
+
+### **DEPOIS** (Hexagonal)
+
+```java
+// ✅ Use Case puro (testável isoladamente)
+public class BuyAssetUseCaseImpl implements BuyAssetUseCase {
+    private final PortfolioRepository repository; // Interface
+    
+    public BuyAssetResult execute(BuyAssetCommand command) {
+        Portfolio portfolio = repository.findByUserId(command.userId())
+            .orElseGet(() -> Portfolio.create(command.userId()));
+        
+        portfolio.buy(...); // Lógica no domínio
+        
+        return repository.save(portfolio);
+    }
+}
+
+// ✅ Teste unitário simples
+class BuyAssetUseCaseTest {
+    @Test
+    void shouldBuyAsset() {
+        // Mock da interface (sem Spring)
+        PortfolioRepository mockRepo = mock(PortfolioRepository.class);
+        BuyAssetUseCase useCase = new BuyAssetUseCaseImpl(mockRepo);
+        
+        var result = useCase.execute(command);
+        
+        assertThat(result).isNotNull();
+    }
+}
+```
+
+**Benefícios:**
+- ✅ Testável sem Spring Context
+- ✅ Lógica centralizada no domínio
+- ✅ Baixo acoplamento
+- ✅ Fácil trocar implementações
+
+---
+
+## 🚀 Estratégia de Migração Incremental
+
+### **Fase 1: Portfolio Module** (2-3 dias)
+- Criar estrutura hexagonal
+- Migrar `Portfolio`, `Position`, `Transaction`
+- Value Objects: `Money`, `Quantity`, `CoinSymbol`
+- Use Cases: `BuyAsset`, `SellAsset`, `GetPortfolio`
+- Manter APIs REST existentes
+
+### **Fase 2: Trading Bots** (3-4 dias)
+- Modelar estratégias como interfaces
+- `GridTradingStrategy`, `DCAStrategy`, `StopLossStrategy`
+- Use Cases: `ExecuteTrade`, `CalculateProfitLoss`
+- Adapters para diferentes exchanges (futuro)
+
+### **Fase 3: Alerts System** (2-3 dias)
+- `AlertRule`, `AlertCondition`, `AlertTrigger`
+- Use Cases: `CreateAlert`, `EvaluateAlerts`
+- Adapters para notificações (Email, Telegram, Discord)
+
+### **Fase 4: Crypto Prices** (2 dias)
+- Port `CryptoPriceProvider`
+- Adapter para CoinGecko
+- Preparar para Binance, Coinbase
+
+---
+
+## ✅ Checklist de Implementação
+
+### Domain Layer
+- [ ] Criar `domain/model` com entidades ricas
+- [ ] Criar `domain/valueobject` (Money, Quantity, etc)
+- [ ] Criar `domain/service` (lógica complexa)
+- [ ] Criar `domain/port/in` (Use Cases)
+- [ ] Criar `domain/port/out` (Repositories, APIs)
+
+### Application Layer
+- [ ] Implementar Use Cases
+- [ ] DTOs de aplicação
+- [ ] Validações de entrada
+
+### Adapter Layer
+- [ ] REST Controllers (delegar para Use Cases)
+- [ ] JPA Repositories (implementar ports)
+- [ ] API Adapters (CoinGecko, SendGrid)
+- [ ] Mappers (Entity ↔ Domain)
+
+### Testing
+- [ ] Testes unitários de domínio (sem Spring)
+- [ ] Testes de Use Cases (mocks de ports)
+- [ ] Testes de integração (adapters)
+
+---
+
+## 📚 Referências
+
+- **Livro**: "Get Your Hands Dirty on Clean Architecture" - Tom Hombergs
+- **Artigo**: [Hexagonal Architecture](https://alistair.cockburn.us/hexagonal-architecture/)
+- **Repo**: [Spring Boot Hexagonal Example](https://github.com/thombergs/buckpal)
+
+---
+
+## 💡 Dica Final
+
+**Não refatore tudo de uma vez!**
+
+Escolha um módulo pequeno (ex: Portfolio), implemente do zero com arquitetura hexagonal, e compare os resultados. Se funcionar bem, migre gradualmente o resto.
+
+A arquitetura hexagonal brilha quando:
+- ✅ Você precisa trocar implementações
+- ✅ Quer testar sem frameworks
+- ✅ Tem lógica de negócio complexa
+- ✅ Integra com múltiplos sistemas externos
+
+Seu projeto tem **todos esses requisitos**! 🎯
